@@ -648,6 +648,10 @@ func TestEndlessBodyIsBounded(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	c := NewWithServers(testAgent, []string{srv.URL})
+	// The size limit must end the read, not the clock. Under the race
+	// detector on a busy machine, 16 MB can take longer than the normal
+	// attempt timeout, and the test then failed for the wrong reason.
+	c.attemptTimeout = time.Minute
 	if _, err := c.Stations(context.Background(), Query{}); err == nil {
 		t.Fatal("want an error for an endless body")
 	}
