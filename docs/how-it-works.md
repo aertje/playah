@@ -38,7 +38,7 @@ The core package imports no user interface library. Each front end is one
 function that runs its own main loop.
 
 ```
-internal/radio/      player.go  state.go  config.go  app.go   standard library only
+internal/radio/      player.go  state.go  config.go  app.go  mpvlog.go   standard library only
 internal/directory/  directory.go                           the Radio Browser client
 internal/ui/tv/      run.go  graph.go  find.go              the tview front end
 main.go                                                     picks a front end from a map
@@ -91,6 +91,36 @@ times per second:
 | `af-metadata/lvl` | Level meter |
 
 A station that sends no ICY tags shows a dash for the track.
+
+### When mpv stops by itself
+
+mpv can die under playah, for example when its audio output goes away
+while the computer sleeps. `Player` then starts a new mpv at the last
+volume and sends a `restart` event. `App.Handle` loads the current stream
+again (a paused stream comes back paused) and shows the notice
+`mpv restarted`. The cause, such as `signal: killed` or `exit code 2`,
+goes to the mpv log.
+
+playah waits a second before each restart, so the audio server has time to
+come back after the computer wakes. After 3 restarts within a minute it
+gives up, and the error `mpv keeps stopping, please restart` shows. While no mpv runs, a
+command fails with that message instead of a raw socket error.
+
+If the connection breaks while mpv still runs, playah kills mpv and the
+same restart follows.
+
+### The mpv log
+
+mpv writes its warnings and errors to a log file:
+
+- macOS: `~/Library/Logs/playah/mpv.log`
+- Linux: `$XDG_STATE_HOME/playah/mpv.log`, which is
+  `~/.local/state/playah/mpv.log` by default
+
+Each new mpv starts an empty log and keeps the previous one as
+`mpv.log.1`, so the log of an mpv that died survives the restart. When mpv
+stops by itself, playah adds a last line naming the cause. playah runs
+without the log if the file cannot be opened.
 
 ### Shutting down
 
@@ -158,6 +188,12 @@ A row of the info panel never wraps, because a row that grew would push
 the rows below it out of the panel. A narrow screen cuts off the end of
 the track title and the audio line instead. The recent table gives the
 spare width to the URL column and cuts off a URL that does not fit.
+
+The foot is one row, so a message never moves the panels above it. `? keys`
+stands at the left, and the latest message stands at the right. A yellow
+notice, such as `mpv restarted`, fades after 5 seconds. A red fault stays
+until the next command, because the status row reads "Error" while it
+lasts and the message tells why.
 
 ## The station finder
 

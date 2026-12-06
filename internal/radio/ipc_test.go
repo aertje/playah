@@ -13,15 +13,22 @@ func TestMpvQuitsWhenTheChannelCloses(t *testing.T) {
 	if _, err := exec.LookPath("mpv"); err != nil {
 		t.Skip("mpv is not installed")
 	}
+	useTempLogDir(t)
 	p, err := StartPlayer(0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p.Close()
 
-	_ = p.conn.Close()
+	// The player starts a new mpv after this one quits, so the test keeps
+	// the channels of the first one.
+	p.mu.Lock()
+	conn, exited := p.conn, p.exited
+	p.mu.Unlock()
+
+	_ = conn.Close()
 	select {
-	case <-p.exited:
+	case <-exited:
 	case <-time.After(10 * time.Second):
 		t.Fatal("mpv still runs after the channel closed")
 	}

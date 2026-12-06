@@ -216,26 +216,68 @@ func TestLetterKeysGoToThePopup(t *testing.T) {
 	h.waitForGone(t, "New stream")
 }
 
-// TestStatusBarHoldsTheMessage checks the foot of the screen. The line of
-// keys stands there at all times, and the message bar takes the row over
-// it only while a message waits, such as the word that mpv leaves when it
-// stops.
+// TestStatusBarHoldsTheMessage checks the foot of the screen. It is one
+// row: the help key stands at the left at all times, and a message, such
+// as the word that mpv leaves when it stops, stands at the right of it.
+// The table above keeps its height.
 func TestStatusBarHoldsTheMessage(t *testing.T) {
 	h := start(t)
 	defer h.stop(t)
 
 	h.waitFor(t, "Recent")
-	if got := h.bottomRow(); !strings.Contains(got, "? all keys") {
-		t.Errorf("the last row reads %q, want the line of keys", got)
+	if got := h.bottomRow(); got != "? keys" {
+		t.Errorf("the last row reads %q, want only the help key", got)
 	}
-	if got := h.messageRow(); !strings.HasPrefix(got, "╚") {
-		t.Errorf("the row over the keys reads %q, want the border of the table", got)
-	}
+	lines := strings.Split(strings.TrimRight(h.text(), "\n"), "\n")
+	border := strings.TrimSpace(lines[len(lines)-2])
 
 	h.app.Player.Events <- radio.Event{Kind: radio.EventExit}
 	h.waitForMessage(t, "mpv stopped")
-	if got := h.bottomRow(); !strings.Contains(got, "? all keys") {
-		t.Errorf("the last row reads %q, want the line of keys under the message", got)
+	got := h.bottomRow()
+	if !strings.HasPrefix(got, "? keys") || !strings.HasSuffix(got, "mpv stopped, please restart") {
+		t.Errorf("the last row reads %q, want the help key, then the message at the right", got)
+	}
+	lines = strings.Split(strings.TrimRight(h.text(), "\n"), "\n")
+	if now := strings.TrimSpace(lines[len(lines)-2]); now != border {
+		t.Errorf("the row over the foot reads %q, want the border of the table %q", now, border)
+	}
+}
+
+// TestNoticeFades checks that a notice leaves the message bar after a
+// short while, and that a fault of the stream stays.
+func TestNoticeFades(t *testing.T) {
+	h := start(t)
+	defer h.stop(t)
+
+	// The test holds the timer of each notice, and fires it once the
+	// notice is on screen.
+	timers := make(chan func(), 4)
+	h.tvapp.QueueUpdate(func() {
+		h.view.afterFunc = func(d time.Duration, f func()) {
+			if d != noticeDuration {
+				t.Errorf("a notice stays %s, want %s", d, noticeDuration)
+			}
+			timers <- f
+		}
+	})
+
+	h.typeText("f")
+	h.waitForMessage(t, "station search is not available")
+	select {
+	case fire := <-timers:
+		fire()
+	case <-time.After(waitTimeout):
+		t.Fatal("the notice started no timer")
+	}
+	h.waitForGone(t, "station search is not available")
+
+	// A fault starts no timer, so nothing clears it.
+	h.app.Player.Events <- radioError("the stream failed")
+	h.waitForMessage(t, "the stream failed")
+	select {
+	case <-timers:
+		t.Error("a fault of the stream started the timer of a notice")
+	default:
 	}
 }
 
@@ -476,7 +518,7 @@ func TestNoticeDoesNotTurnTheStatusToError(t *testing.T) {
 	h.waitForStatus(t, radio.StatusPlaying)
 
 	h.typeText("f")
-	h.waitForMessage(t, "playah has no station directory")
+	h.waitForMessage(t, "station search is not available")
 	if got := h.infoText(); !strings.Contains(got, statusText(radio.StatusPlaying)) ||
 		strings.Contains(got, statusText(radio.StatusError)) {
 		t.Errorf("the info panel holds\n%s\nwant the status row of a stream that plays", got)
@@ -486,13 +528,13 @@ func TestNoticeDoesNotTurnTheStatusToError(t *testing.T) {
 // TestMessageTextColors checks the colors of the message bar: red for a
 // fault of the stream, yellow for a note, and the fault wins.
 func TestMessageTextColors(t *testing.T) {
-	if got := messageText(radio.State{Err: "bad"}); got != " [red]bad[-]" {
+	if got := messageText(radio.State{Err: "bad"}); got != "[red]bad[-] " {
 		t.Errorf("a stream fault reads %q, want red", got)
 	}
-	if got := messageText(radio.State{Notice: "note"}); got != " [yellow]note[-]" {
+	if got := messageText(radio.State{Notice: "note"}); got != "[yellow]note[-] " {
 		t.Errorf("a notice reads %q, want yellow", got)
 	}
-	if got := messageText(radio.State{Err: "bad", Notice: "note"}); got != " [red]bad[-]" {
+	if got := messageText(radio.State{Err: "bad", Notice: "note"}); got != "[red]bad[-] " {
 		t.Errorf("both set read %q, want the fault in red", got)
 	}
 	if got := messageText(radio.State{}); got != "" {

@@ -234,7 +234,7 @@ func TestBadConfigIsAnErrorAndStaysOnDisk(t *testing.T) {
 	if err == nil {
 		t.Fatal("a broken config loaded")
 	}
-	if !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "Fix or remove") {
+	if !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "fix or remove") {
 		t.Errorf("the error %q must name the file and tell the fix", err)
 	}
 	if got, _ := os.ReadFile(path); string(got) != "{broken" {

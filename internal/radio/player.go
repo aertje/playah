@@ -19,6 +19,11 @@ const (
 	EventProperty = "property"
 	EventError    = "error"
 	EventExit     = "exit"
+
+	// EventRestart tells that mpv ended by itself and that the player
+	// started a new mpv. The new mpv plays nothing yet: App.Handle loads
+	// the stream again.
+	EventRestart = "restart"
 )
 
 // meterLabel names the level filter in the mpv audio chain.
@@ -41,10 +46,10 @@ const meterFilter = "@" + meterLabel + ":lavfi=[astats=metadata=1:reset=1:" +
 
 // Event is one message from mpv.
 type Event struct {
-	Kind string // EventProperty, EventError or EventExit
+	Kind string // EventProperty, EventError, EventExit or EventRestart
 	Name string // property name, for EventProperty
 	Data any    // property value, for EventProperty
-	Text string // message, for EventError
+	Text string // message, for EventError, EventExit and EventRestart
 
 	// Stream names the stream that the event belongs to, by the number
 	// that Player.Load gave it. A property event and the end of a failed
@@ -54,27 +59,51 @@ type Event struct {
 	Stream int64
 }
 
-// Player runs one mpv process and talks to it over the JSON IPC socket.
+// Player runs an mpv process and talks to it over the JSON IPC socket.
+//
+// When mpv ends by itself, for example because its audio output went away
+// while the computer slept, the player starts a new mpv and sends
+// EventRestart. It gives up after maxRestarts restarts within
+// restartWindow, and sends EventExit.
 type Player struct {
-	cmd    *exec.Cmd
-	conn   net.Conn
 	Events chan Event
 
 	// done closes first when Close starts. It frees a reader that waits
 	// to deliver an event while nobody reads Events.
 	done chan struct{}
 
-	// exited closes when the mpv process ends. Only waitLoop calls
-	// cmd.Wait, because two calls at the same time are a data race.
-	exited chan struct{}
-
 	// stream counts the loadfile commands that the player sent. Load
-	// moves it, and App reads it from the goroutine of the screen.
+	// moves it, and App reads it from the goroutine of the screen. It
+	// keeps counting across a restart, so an event of the old mpv cannot
+	// pass for the stream that the new mpv plays.
 	stream atomic.Int64
 
 	mu     sync.Mutex
 	nextID int64
 	closed bool
+
+	// cmd, conn and exited belong to the current mpv process, and a
+	// restart replaces all three. exited closes when that process ends.
+	// Only waitLoop calls cmd.Wait, because two calls at the same time
+	// are a data race.
+	cmd    *exec.Cmd
+	conn   net.Conn
+	exited chan struct{}
+
+	// gone holds the reason that no mpv takes commands, while the player
+	// waits to restart it or after it gave up. A command then fails with
+	// this message instead of a raw socket error.
+	gone error
+
+	// broke tells that the reader killed the current mpv, because the
+	// connection broke while mpv still ran.
+	broke bool
+
+	// volume is the volume that a new mpv starts with.
+	volume int
+
+	// restarts holds the times of the recent restarts.
+	restarts []time.Time
 
 	// reported tells that the user interface heard of the end of mpv.
 	// The reader and the waiter both see that end, and one message is
@@ -123,30 +152,57 @@ const (
 	// it calls a read error a broken connection. A dead mpv closes the
 	// socket first, and waitLoop then names the true cause.
 	brokenGrace = time.Second
+
+	// maxRestarts is how many times the player starts mpv again within
+	// restartWindow. An mpv that keeps dying would otherwise restart
+	// forever.
+	maxRestarts   = 3
+	restartWindow = time.Minute
+
+	// restartDelay is the pause before a restart. After the computer
+	// wakes, the audio server may need a moment before it takes a new
+	// client.
+	restartDelay = time.Second
 )
 
 // brokenText is the message for a read error while mpv still runs.
-const brokenText = "the connection to mpv broke. Restart playah"
+const brokenText = "lost the connection to mpv, please restart"
+
+// brokenCause names the end of an mpv that the reader killed, because
+// the connection broke while mpv still ran.
+const brokenCause = "the connection to mpv broke"
+
+// errNoMpv is the fault of a command that met an mpv which had just ended.
+// The exit event follows at once, and its message names the cause.
+var errNoMpv = errors.New("mpv is not running")
 
 // StartPlayer starts mpv in idle mode and connects to it.
-//
-// mpv gets one end of a socket pair as its IPC channel, so no socket file
-// exists for another process to find. mpv quits when that channel closes,
-// which also happens when playah dies without a chance to clean up.
 func StartPlayer(volume int) (*Player, error) {
 	if _, err := exec.LookPath("mpv"); err != nil {
-		return nil, errors.New("mpv is not on the PATH. Install mpv first")
+		return nil, errors.New("mpv is not on the PATH, please install mpv first")
 	}
 
-	conn, child, err := socketPair()
-	if err != nil {
-		return nil, fmt.Errorf("the IPC channel to mpv did not open: %w", err)
+	p := newPlayer(nil, eventBuffer)
+	p.volume = volume
+	if err := p.spawn(); err != nil {
+		p.Close()
+		return nil, err
 	}
+	return p, nil
+}
 
-	cmd := exec.Command("mpv",
+// mpvArgs returns the command line of mpv.
+//
+// mpv writes its warnings and errors to its output, which the player sends
+// to the log file. The quiet option drops the status line, and mpv reads
+// no keys from the terminal.
+func mpvArgs(volume int) []string {
+	return []string{
 		"--idle=yes",
 		"--no-video",
-		"--no-terminal",
+		"--quiet",
+		"--no-input-terminal",
+		"--msg-level=all=warn",
 		"--pause=no",
 		"--cache=yes",
 		"--cache-pause-initial=yes",
@@ -154,27 +210,67 @@ func StartPlayer(volume int) (*Player, error) {
 		// The first extra file is file descriptor 3 in the child.
 		"--input-ipc-client=fd://3",
 		fmt.Sprintf("--volume=%d", volume),
-	)
-	cmd.ExtraFiles = []*os.File{child}
-	err = cmd.Start()
-	// The child holds its own copy now. Without this close, mpv would
-	// never see the end of the channel when playah dies.
-	_ = child.Close()
+	}
+}
+
+// spawn starts one mpv process and makes it the current one.
+//
+// mpv gets one end of a socket pair as its IPC channel, so no socket file
+// exists for another process to find. mpv quits when that channel closes,
+// which also happens when playah dies without a chance to clean up.
+func (p *Player) spawn() error {
+	conn, child, err := socketPair()
 	if err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("mpv did not start: %w", err)
+		return fmt.Errorf("the IPC channel to mpv did not open: %w", err)
 	}
 
-	p := newPlayer(conn, eventBuffer)
-	p.cmd = cmd
-	p.exited = make(chan struct{})
+	p.mu.Lock()
+	volume := p.volume
+	p.mu.Unlock()
+
+	cmd := exec.Command("mpv", mpvArgs(volume)...)
+	cmd.ExtraFiles = []*os.File{child}
+	// The log is optional: mpv plays without it.
+	logFile, _ := openMpvLog()
+	if logFile != nil {
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+	}
+	err = cmd.Start()
+	// The child holds its own copies now. Without this close, mpv would
+	// never see the end of the channel when playah dies.
+	_ = child.Close()
+	if logFile != nil {
+		_ = logFile.Close()
+	}
+	if err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("mpv did not start: %w", err)
+	}
+
+	exited := make(chan struct{})
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = conn.Close()
+		return errors.New("the player is closed")
+	}
+	p.cmd, p.conn, p.exited = cmd, conn, exited
+	p.gone = nil
+	p.broke = false
+	p.reported = false
+	p.quietID = 0
+	p.loads = nil
+	p.mu.Unlock()
+
 	go p.readLoop()
-	go p.waitLoop()
+	go p.waitLoop(cmd, conn, exited)
 
 	for i, name := range properties {
 		if err := p.command("observe_property", i+1, name); err != nil {
-			p.Close()
-			return nil, err
+			return err
 		}
 	}
 
@@ -185,7 +281,7 @@ func StartPlayer(volume int) (*Player, error) {
 	// there stops the audio.
 	_ = p.writeCommand(true, "af", "add", meterFilter)
 
-	return p, nil
+	return nil
 }
 
 // socketPair makes a connected pair of unix sockets. The first is the
@@ -245,8 +341,22 @@ func (p *Player) Stop() error { return p.command("stop") }
 // TogglePause switches between play and pause.
 func (p *Player) TogglePause() error { return p.command("cycle", "pause") }
 
-// SetVolume sets the mpv volume in percent.
-func (p *Player) SetVolume(v int) error { return p.command("set_property", "volume", v) }
+// SetPause pauses or resumes the sound.
+func (p *Player) SetPause(paused bool) error {
+	return p.command("set_property", "pause", paused)
+}
+
+// SetVolume sets the mpv volume in percent. A restarted mpv starts with
+// the last volume that mpv took.
+func (p *Player) SetVolume(v int) error {
+	if err := p.command("set_property", "volume", v); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.volume = v
+	p.mu.Unlock()
+	return nil
+}
 
 // Close shuts mpv down and releases the connection. It is safe to call
 // more than once.
@@ -260,23 +370,24 @@ func (p *Player) Close() {
 	if p.done != nil {
 		close(p.done)
 	}
+	cmd, conn, exited := p.cmd, p.conn, p.exited
 	p.mu.Unlock()
 
 	_ = p.writeCommand(false, "quit")
-	if p.cmd != nil && p.exited != nil {
+	if cmd != nil && exited != nil {
 		select {
-		case <-p.exited:
+		case <-exited:
 		case <-time.After(2 * time.Second):
 			// mpv ignored the quit command.
-			_ = p.cmd.Process.Kill()
+			_ = cmd.Process.Kill()
 			select {
-			case <-p.exited:
+			case <-exited:
 			case <-time.After(2 * time.Second):
 			}
 		}
 	}
-	if p.conn != nil {
-		_ = p.conn.Close()
+	if conn != nil {
+		_ = conn.Close()
 	}
 }
 
@@ -305,8 +416,17 @@ func (p *Player) write(quiet, load bool, args ...any) error {
 
 	// A player without a connection cannot send a command. The user
 	// interface shows the message, and the process continues.
+	if p.gone != nil {
+		return p.gone
+	}
 	if p.conn == nil {
 		return errors.New("the player has no connection to mpv")
+	}
+	select {
+	case <-p.exited:
+		// The waiter sets gone in a moment.
+		return errNoMpv
+	default:
 	}
 
 	id := p.nextID + 1
@@ -335,6 +455,13 @@ func (p *Player) write(quiet, load bool, args ...any) error {
 			// The command did not go out, so the stream does not exist.
 			delete(p.loads, id)
 			p.stream.Add(-1)
+		}
+		// A socket that the other end closed means that mpv ended, and
+		// the exit event names the cause. A raw "broken pipe" helps no
+		// one.
+		if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) ||
+			errors.Is(err, net.ErrClosed) {
+			return errNoMpv
 		}
 		return err
 	}
@@ -438,8 +565,16 @@ func (t *streamTracker) failed(stream int64) {
 }
 
 // readLoop reads the newline delimited JSON that mpv sends.
+//
+// Each mpv process gets its own reader, which reads the connection that was
+// current when it started. A restart starts a new reader, and the stream
+// tracker starts afresh with it.
 func (p *Player) readLoop() {
-	reader := bufio.NewReaderSize(p.conn, 64*1024)
+	p.mu.Lock()
+	cmd, conn, exited := p.cmd, p.conn, p.exited
+	p.mu.Unlock()
+
+	reader := bufio.NewReaderSize(conn, 64*1024)
 	var tracker streamTracker
 
 	for {
@@ -448,7 +583,7 @@ func (p *Player) readLoop() {
 			continue
 		}
 		if err != nil {
-			p.readFailed()
+			p.readFailed(cmd, exited)
 			return
 		}
 
@@ -469,7 +604,7 @@ func (p *Player) readLoop() {
 			tracker.started(msg.EntryID)
 
 		case msg.Event == "end-file" && msg.Reason == "error":
-			p.send(Event{Kind: EventError, Text: "the stream failed. Check the URL", Stream: tracker.current})
+			p.send(Event{Kind: EventError, Text: "the stream failed, check the URL", Stream: tracker.current})
 
 		case msg.Event == "":
 			p.reply(&tracker, msg)
@@ -505,9 +640,9 @@ func (p *Player) reply(tracker *streamTracker, msg ipcMessage) {
 	p.send(Event{Kind: EventError, Text: "mpv: " + msg.Error, Stream: stream})
 }
 
-// readFailed reports a read error. A read error after Close is the normal
-// end of the reader.
-func (p *Player) readFailed() {
+// readFailed handles a read error of the reader of one mpv process. A read
+// error after Close is the normal end of the reader.
+func (p *Player) readFailed(cmd *exec.Cmd, exited <-chan struct{}) {
 	p.mu.Lock()
 	closed := p.closed
 	p.mu.Unlock()
@@ -517,14 +652,26 @@ func (p *Player) readFailed() {
 
 	// A dead mpv closes the socket before the waiter sees the exit, and
 	// the exit message names the cause better than a broken connection.
-	if p.exited != nil {
+	if exited != nil {
 		select {
-		case <-p.exited:
+		case <-exited:
 			return
 		case <-time.After(brokenGrace):
 		case <-p.done:
 			return
 		}
+	}
+
+	// mpv still runs, but nothing can reach it. The reader kills it, and
+	// the waiter then starts a new one.
+	if cmd != nil {
+		p.mu.Lock()
+		if p.cmd == cmd {
+			p.broke = true
+		}
+		p.mu.Unlock()
+		_ = cmd.Process.Kill()
+		return
 	}
 	if p.markReported() {
 		p.send(Event{Kind: EventError, Text: brokenText, Stream: p.Stream()})
@@ -543,18 +690,115 @@ func (p *Player) markReported() bool {
 	return true
 }
 
-// waitLoop reaps the mpv process and reports its end. It is the only
-// caller of cmd.Wait.
-func (p *Player) waitLoop() {
-	_ = p.cmd.Wait()
-	close(p.exited)
+// waitLoop reaps one mpv process, and it starts a new one when the
+// process ended by itself. It is the only caller of cmd.Wait.
+func (p *Player) waitLoop(cmd *exec.Cmd, conn net.Conn, exited chan struct{}) {
+	err := cmd.Wait()
+	close(exited)
+	// The connection of a dead mpv is no use, and the close frees the
+	// reader of this process.
+	_ = conn.Close()
 
 	p.mu.Lock()
 	closed := p.closed
-	p.mu.Unlock()
-	if !closed && p.markReported() {
-		p.send(Event{Kind: EventExit})
+	cause := exitCause(cmd.ProcessState, err)
+	if p.broke && p.cmd == cmd {
+		cause = brokenCause
 	}
+	p.mu.Unlock()
+	if closed {
+		return
+	}
+
+	appendMpvLog("playah: mpv ended: " + cause)
+	p.recover()
+}
+
+// The messages of a restart. They stay short for the screen: the log
+// names the cause.
+const (
+	restartedText     = "mpv restarted"
+	restartingText    = "mpv is restarting"
+	keepsStoppingText = "mpv keeps stopping, please restart"
+	noRestartText     = "mpv could not start again, please restart"
+)
+
+// recover starts a new mpv after the current one ended, unless mpv ended
+// too often of late. The cause goes to the log by the caller.
+func (p *Player) recover() {
+	if !p.allowRestart(time.Now()) {
+		p.giveUp(errors.New(keepsStoppingText))
+		return
+	}
+
+	p.setGone(errors.New(restartingText))
+	select {
+	case <-time.After(restartDelay):
+	case <-p.done:
+		return
+	}
+
+	if err := p.spawn(); err != nil {
+		p.mu.Lock()
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
+			return
+		}
+		appendMpvLog("playah: mpv did not restart: " + err.Error())
+		p.giveUp(errors.New(noRestartText))
+		return
+	}
+	p.send(Event{Kind: EventRestart, Text: restartedText})
+}
+
+// allowRestart notes one restart at the given time, and it reports whether
+// the restart stays within the limit.
+func (p *Player) allowRestart(now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	recent := p.restarts[:0]
+	for _, t := range p.restarts {
+		if now.Sub(t) < restartWindow {
+			recent = append(recent, t)
+		}
+	}
+	p.restarts = recent
+	if len(p.restarts) >= maxRestarts {
+		return false
+	}
+	p.restarts = append(p.restarts, now)
+	return true
+}
+
+// setGone makes each command fail with the given message.
+func (p *Player) setGone(err error) {
+	p.mu.Lock()
+	p.gone = err
+	p.mu.Unlock()
+}
+
+// giveUp tells the user interface that mpv is gone for good.
+func (p *Player) giveUp(err error) {
+	p.setGone(err)
+	if p.markReported() {
+		p.send(Event{Kind: EventExit, Text: err.Error()})
+	}
+}
+
+// exitCause describes how a process ended, such as "exit code 2" or
+// "signal: broken pipe".
+func exitCause(state *os.ProcessState, err error) string {
+	if state == nil {
+		if err != nil {
+			return err.Error()
+		}
+		return "unknown cause"
+	}
+	if ws, ok := state.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return "signal: " + ws.Signal().String()
+	}
+	return fmt.Sprintf("exit code %d", state.ExitCode())
 }
 
 // takeLoad returns the stream of a loadfile request, and it forgets the

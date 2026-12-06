@@ -64,12 +64,18 @@ const nameWidth = 28
 // play states.
 const helpWidth = 56
 
-// keysHint stands at the foot of the main page, as the finder has its own
-// line of keys. It names the keys that the user needs most, and the help
-// key for the rest. The line fits a terminal of 78 columns.
-const keysHint = " [yellow]Enter[-] [gray]play[-]  [yellow]s[-] [gray]stop[-]  [yellow]p[-] [gray]pause[-]" +
-	"  [yellow]a[-] [gray]add[-]  [yellow]f[-] [gray]find[-]  [yellow]+ -[-] [gray]volume[-]" +
-	"  [yellow]?[-] [gray]all keys[-]  [yellow]q[-] [gray]quit[-]"
+// keysHint stands at the left of the foot of the main page, as the finder
+// has its own line of keys. It names only the help key, so the rest of the
+// row is free for the message bar.
+const keysHint = " [yellow]?[-] [gray]keys[-]"
+
+// keysHintWidth is the number of columns that keysHint fills on screen.
+const keysHintWidth = 7
+
+// noticeDuration is how long a notice stays in the message bar. A fault
+// of the stream stays until the next command, because the status row
+// reads "Error" while it lasts, and the message tells why.
+const noticeDuration = 5 * time.Second
 
 // binding is one key and what it does. The help popup shows the list.
 type binding struct{ keys, what string }
@@ -105,11 +111,18 @@ type view struct {
 	help   *tview.TextView
 	find   *finder
 
-	// body is the main page. At its foot stands the line of keys, and
-	// over it the message bar, which takes no row while no message waits.
+	// body is the main page. Its foot is one row: the help key at the
+	// left, and the message bar at the right.
 	body    *tview.Flex
 	message *tview.TextView
 	keysBar *tview.TextView
+
+	// noticeGen counts the messages that the bar showed. A timer clears
+	// the notice only when no newer message came since it started.
+	// afterFunc starts that timer; a test replaces it to fire the timer
+	// when it wants, instead of racing a real clock.
+	noticeGen int
+	afterFunc func(time.Duration, func())
 
 	// The four fields hold the text of the last draw. render compares
 	// against them, so an mpv update that changes nothing on screen costs
@@ -182,7 +195,11 @@ func runWith(a *radio.App, screen tcell.Screen, ready func(*view)) error {
 
 // newView builds the widget tree.
 func newView(app *tview.Application, a *radio.App) *view {
-	v := &view{app: app, a: a, updates: make(chan func()), done: make(chan struct{})}
+	v := &view{
+		app: app, a: a,
+		afterFunc: func(d time.Duration, f func()) { time.AfterFunc(d, f) },
+		updates: make(chan func()), done: make(chan struct{}),
+	}
 
 	v.input = tview.NewInputField().
 		SetLabel(" URL  ").
@@ -224,7 +241,8 @@ func newView(app *tview.Application, a *radio.App) *view {
 		}
 	})
 
-	v.message = tview.NewTextView().SetDynamicColors(true)
+	v.message = tview.NewTextView().SetDynamicColors(true).SetWrap(false).
+		SetTextAlign(tview.AlignRight)
 	v.keysBar = tview.NewTextView().SetDynamicColors(true).SetText(keysHint)
 
 	v.help = tview.NewTextView().SetDynamicColors(true).SetText(helpText())
@@ -250,11 +268,14 @@ func (v *view) root() tview.Primitive {
 	v.top = tview.NewFlex().AddItem(v.info, 0, 1, false)
 	v.placeMeter()
 
+	foot := tview.NewFlex().
+		AddItem(v.keysBar, keysHintWidth, 0, false).
+		AddItem(v.message, 0, 1, false)
+
 	v.body = tview.NewFlex().SetDirection(tview.FlexRow).
 		AddItem(v.top, topHeight, 0, false).
 		AddItem(v.recent, 0, 1, true).
-		AddItem(v.message, 0, 0, false).
-		AddItem(v.keysBar, 1, 0, false)
+		AddItem(foot, 1, 0, false)
 	return v.body
 }
 
@@ -325,7 +346,7 @@ func (v *view) closeAdd() {
 // directory says so in the message bar instead.
 func (v *view) openFind() {
 	if v.a.Directory == nil {
-		v.a.State.Notice = "playah has no station directory"
+		v.a.State.Notice = "station search is not available"
 		_ = v.render()
 		return
 	}
@@ -585,28 +606,44 @@ func (v *view) render() bool {
 	if text := messageText(s); text != v.lastMessage {
 		v.lastMessage = text
 		v.message.SetText(text)
-		height := 0
-		if text != "" {
-			height = 1
+		v.noticeGen++
+		if s.Err == "" && s.Notice != "" {
+			v.expireNotice(v.noticeGen)
 		}
-		v.body.ResizeItem(v.message, height, 0)
 		changed = true
 	}
 	return changed
 }
 
-// messageText writes the message bar. The bar holds the last message, for
-// example the fault of a stream that failed, or the word that mpv left
-// when it stopped. A stream fault stands in red, and a note that is not
-// about the stream, such as a failed config save, in yellow. With no
-// message the text stays empty, and the bar gives its row back to the
-// recent table.
+// expireNotice clears the notice after a short while, unless another
+// message replaced it before then.
+func (v *view) expireNotice(gen int) {
+	v.afterFunc(noticeDuration, func() {
+		work := func() {
+			if v.noticeGen != gen {
+				return
+			}
+			v.a.State.Notice = ""
+			_ = v.render()
+		}
+		select {
+		case v.updates <- work:
+		case <-v.done:
+		}
+	})
+}
+
+// messageText writes the message bar, which stands at the right of the
+// foot row. The bar holds the last message, for example the fault of a
+// stream that failed, or the word that mpv left when it stopped. A stream
+// fault stands in red, and a note that is not about the stream, such as a
+// restart of mpv, in yellow. With no message the text stays empty.
 func messageText(s radio.State) string {
 	if s.Err != "" {
-		return fmt.Sprintf(" [red]%s[-]", tview.Escape(s.Err))
+		return fmt.Sprintf("[red]%s[-] ", tview.Escape(s.Err))
 	}
 	if s.Notice != "" {
-		return fmt.Sprintf(" [yellow]%s[-]", tview.Escape(s.Notice))
+		return fmt.Sprintf("[yellow]%s[-] ", tview.Escape(s.Notice))
 	}
 	return ""
 }

@@ -106,10 +106,10 @@ func LoadConfig() (Config, error) {
 		return cfg, nil
 	}
 	if err != nil {
-		return Config{}, fmt.Errorf("the config file %s cannot be read: %w. Fix or remove it", path, err)
+		return Config{}, fmt.Errorf("the config file %s cannot be read: %w, fix or remove it", path, err)
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return Config{}, fmt.Errorf("the config file %s is not valid: %w. Fix or remove it", path, err)
+		return Config{}, fmt.Errorf("the config file %s is not valid: %w, fix or remove it", path, err)
 	}
 	if cfg.Volume < minVolume || cfg.Volume > maxVolume {
 		cfg.Volume = defaultVol

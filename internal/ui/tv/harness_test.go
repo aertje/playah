@@ -351,12 +351,9 @@ func (h *harness) bottomRow() string {
 	return strings.TrimSpace(lines[len(lines)-1])
 }
 
-// messageRow reads the row over the line of keys, where the message bar
-// stands while a message waits.
-func (h *harness) messageRow() string {
-	lines := strings.Split(strings.TrimRight(h.text(), "\n"), "\n")
-	return strings.TrimSpace(lines[len(lines)-2])
-}
+// messageRow reads the foot row, where the message bar stands at the
+// right of the help key.
+func (h *harness) messageRow() string { return h.bottomRow() }
 
 // waitForMessage reads the message bar until it holds the text.
 func (h *harness) waitForMessage(t *testing.T, want string) {

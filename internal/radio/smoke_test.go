@@ -13,6 +13,7 @@ func TestSmokeStream(t *testing.T) {
 		t.Skip("set PLAYAH_SMOKE=1 to play a real stream (needs mpv and a network connection)")
 	}
 
+	useTempLogDir(t)
 	p, err := StartPlayer(0)
 	if err != nil {
 		t.Fatal(err)

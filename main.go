@@ -78,7 +78,7 @@ func run() error {
 
 	frontend, ok := frontends[*uiName]
 	if !ok {
-		return fmt.Errorf("unknown user interface %q. This build has: %s",
+		return fmt.Errorf("unknown user interface %q, this build has: %s",
 			*uiName, strings.Join(names, ", "))
 	}
 

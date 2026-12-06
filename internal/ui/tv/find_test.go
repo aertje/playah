@@ -288,5 +288,5 @@ func TestFindWithoutDirectory(t *testing.T) {
 	defer h.stop(t)
 
 	h.typeText("f")
-	h.waitFor(t, "playah has no station directory")
+	h.waitFor(t, "station search is not available")
 }

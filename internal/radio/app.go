@@ -193,7 +193,36 @@ func (a *App) Handle(ev Event) {
 	case EventError:
 		a.State.Err = ev.Text
 	case EventExit:
-		a.State.Err = "mpv stopped. Restart playah"
+		a.State.Err = ev.Text
+		if a.State.Err == "" {
+			a.State.Err = "mpv stopped, please restart"
+		}
+	case EventRestart:
+		a.resume(ev.Text)
+	}
+}
+
+// resume loads the stream again after the player started a new mpv, so
+// the sound comes back by itself. A paused stream comes back paused. The
+// notice tells why the sound broke off, and it clears the fault of a
+// command that met the dead mpv.
+func (a *App) resume(why string) {
+	a.State.Err = ""
+	a.State.Notice = why
+	if !a.State.Loaded || a.State.URL == "" {
+		return
+	}
+
+	paused := a.State.Paused
+	a.State.clearTrack()
+	if err := a.Player.Load(a.State.URL); err != nil {
+		a.State.Err = err.Error()
+		return
+	}
+	if paused {
+		if err := a.Player.SetPause(true); err != nil {
+			a.State.Err = err.Error()
+		}
 	}
 }
 
